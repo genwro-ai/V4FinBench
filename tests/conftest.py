@@ -9,13 +9,7 @@ from v4finbench.data.splits import SplitConfig, TemporalSplit, get_split
 
 @pytest.fixture
 def small_splits() -> SplitConfig:
-    return SplitConfig(
-        first_test_year=2012,
-        last_test_year=2013,
-        min_train_positives=1,
-        min_val_positives=1,
-        min_test_positives=1,
-    )
+    return SplitConfig(first_test_year=2012, last_test_year=2013)
 
 
 @pytest.fixture
@@ -33,7 +27,6 @@ def labeled_frame() -> pd.DataFrame:
                     "feature": label * 2.0 + rng.normal(scale=0.3),
                     "has_multiple_industries": bool(firm % 2),
                     "main_label": label,
-                    "label_observed_year": year + 1,
                 }
             )
     return pd.DataFrame(rows)

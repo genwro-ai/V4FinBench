@@ -1,8 +1,11 @@
 # Reproduction
 
 ```bash
-uv sync --extra dev
+uv sync --locked --all-extras
 ```
+
+This installs every extra (dev tools, `pytabkit`, torch, TabPFN, TabICL). A
+narrower `uv sync --extra dev` removes the others from the environment.
 
 ## Data
 
@@ -23,18 +26,16 @@ to `results/generated/data_summary/`.
 ## Baselines
 
 ```bash
-uv sync --extra dev --extra neural
 uv run python scripts/run_baselines.py
 ```
 
 Runs every model in `configs/baselines/standard.yaml` (logistic regression,
-XGBoost, LightGBM, CatBoost, RealMLP, TabM) on all horizons and test years.
-Useful options: `--models xgboost catboost`, `--horizons 1 3`,
-`--test-year 2014`, `--track main` for the 15 main-track tasks only,
+XGBoost, LightGBM, CatBoost, TabM) on all 25 tasks. Useful options:
+`--models xgboost catboost`, `--horizons 1 3`, `--test-year 2014`,
 `--n-trials 5` for a quick run, `--save-models`.
 
-On macOS, run `realmlp`/`tabm` in a separate invocation from
-`xgboost`/`lightgbm`: torch and Homebrew's `libomp` cannot share a process.
+On macOS, run `tabm` in a separate invocation from `xgboost`/`lightgbm`: torch
+and Homebrew's `libomp` cannot share a process.
 
 ## Foundation models
 
@@ -44,20 +45,19 @@ TabPFN-3.5 weights require an accepted license and a Prior Labs API key
 set `TABPFN_MODEL_CACHE_DIR`.
 
 In-context (no training) runs through the baseline runner with its own config:
-TabPFN and TabICL, each with a 100k-row stratified sample of the training set,
-random undersampling, random oversampling or prototype undersampling as context
-(all capped at 100k rows).
+`tabpfn_default` and `tabicl_default` use a 100k-row stratified sample of the
+training set as context; `tabpfn_tuned` and `tabicl_tuned` pick the context per
+task on validation PR-AUC from the grid in the config.
 
 ```bash
-uv sync --extra tabpfn
 uv run python scripts/run_baselines.py \
-  --config configs/foundation/in_context.yaml --track main
+  --config configs/foundation/in_context.yaml --models tabpfn_default
 ```
 
-Fine-tuning runs one estimator and sampling variant per call (sampling: `none`,
-`undersample`, `prototype_undersampling`). For each task it fine-tunes for up to
-10 epochs per learning rate in `configs/foundation/finetune.yaml`, early
-stopping on the validation years, keeps the learning rate with the best
+Fine-tuning is deferred. It runs one estimator and sampling variant per call
+(sampling: `none`, `undersample`). For each task it fine-tunes for up to 10
+epochs per learning rate in `configs/foundation/finetune.yaml`, early stopping
+on the validation years (patience 3), keeps the learning rate with the best
 validation PR-AUC and saves that run's best-epoch weights next to its results.
 
 ```bash
@@ -76,35 +76,49 @@ from the checkout:
 bash slurm/setup.sh
 ```
 
-This installs the environment, builds labels and task files (including
-`cells_main.txt` for the main track) and checks that both models load. Then
-submit one array per model, one element per task:
+This installs the environment (`uv sync --locked --all-extras`), builds labels
+and task files and checks that both models load. Then submit one array per
+model, one element per task (line of `cells.txt`):
 
 ```bash
-RUNNER=baseline CONFIG=configs/foundation/in_context.yaml MODEL=tabpfn_sample \
-  sbatch --array=0-14 slurm/task.sbatch
-RUNNER=finetune ESTIMATOR=tabpfn SAMPLING=none sbatch --array=0-14 slurm/task.sbatch
+RUNNER=baseline CONFIG=configs/foundation/in_context.yaml MODEL=tabpfn_default \
+  sbatch --array=0-24 slurm/task.sbatch
+RUNNER=baseline CONFIG=configs/baselines/standard.yaml MODEL=tabm \
+  sbatch --array=0-24 slurm/task.sbatch
+RUNNER=finetune ESTIMATOR=tabpfn SAMPLING=none sbatch --array=0-24 slurm/task.sbatch
 ```
 
 ## Outputs and evaluation
 
 `run_baselines.py` writes one pair of files per model and split under
-`results/generated/baselines/h{h}/Y{Y}/`: `{model}.parquet` with per-row test
-scores (model, horizon, test year, `emis_id`, label, score, thresholded
-prediction, unseen-firm flag) and `{model}.metrics.json` with the split's
-metrics, selected hyperparameters, timings and hardware. Existing cells are
-skipped unless `--overwrite` is given, so jobs can run in parallel and be
-resubmitted.
+`results/generated/baselines/h{h}/Y{Y}/` (`finetune_foundation.py` under
+`results/generated/finetune/`): `{model}.parquet` with per-row validation and
+test scores (model, horizon, test year, `split`, row index, `emis_id`, country,
+label, score, thresholded prediction, unseen-firm flag) and
+`{model}.metrics.json` with the split's metrics, selected hyperparameters,
+timings, hardware and provenance (config hash, hash of the
+`src/v4finbench/data` and `models` code, label-file hash, package versions,
+commit, dirty flag). A cell is skipped only when its config, code and data
+hashes and package versions all match; otherwise it reruns. `--overwrite`
+forces a rerun. Jobs can run in parallel and be resubmitted.
 
 Summarize with confidence intervals:
 
 ```bash
 uv run python scripts/evaluate.py
 uv run python scripts/evaluate.py --track full
+uv run python scripts/evaluate.py \
+  --results results/generated/baselines results/generated/finetune
 ```
 
-This writes to `results/generated/summary/`: `{main,full}_summary.csv` (metrics
-with 95% intervals per model and horizon, for all firms, seen and unseen firms
-and each country), `{main,full}_paired.csv` (paired model differences) and
-`per_split.csv` (one row per model and task). All models must cover the same
-tasks.
+`evaluate.py` reads `h*/Y*/*.parquet` under each `--results` root, uses the test
+rows and fails on duplicate rows or conflicting labels. It writes to
+`results/generated/summary/`: `{track}_summary.csv` (metrics with 95% intervals
+per model and horizon), `{track}_paired.csv` (paired model differences) and
+`{track}_per_split.csv` (one row per model and task). Models that do not cover
+every task of the track are excluded.
+
+`scripts/time_models.py --models xgboost` refits each task's selected
+configuration and times training and inference on the current machine; its
+search time is the sum of the tuning trials' training and validation-inference
+times.

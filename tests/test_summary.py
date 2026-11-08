@@ -79,3 +79,37 @@ def test_bootstrap_intervals_and_paired_differences() -> None:
     auc = paired[paired.metric == "roc_auc"].iloc[0]
     assert (auc.model_a, auc.model_b) == ("bad", "good")
     assert auc.high < 0
+
+
+def _score_file(root, model, y_true, split="test", horizon=1, test_year=2015):
+    cell = root / f"h{horizon}" / f"Y{test_year}"
+    cell.mkdir(parents=True, exist_ok=True)
+    frame = pd.DataFrame(
+        {
+            "model": model,
+            "horizon": horizon,
+            "test_year": test_year,
+            "split": split,
+            "row_idx": range(len(y_true)),
+            "emis_id": range(len(y_true)),
+            "country": 0,
+            "y_true": y_true,
+            "score": 0.5,
+        }
+    )
+    frame.to_parquet(cell / f"{model}.parquet")
+
+
+def test_load_scores_keeps_test_rows_and_rejects_bad_inputs(tmp_path) -> None:
+    from v4finbench.evaluation.summary import load_scores
+
+    _score_file(tmp_path, "a", [0, 1])
+    _score_file(tmp_path, "a_val", [0, 1], split="val")
+    assert set(load_scores([tmp_path])["model"]) == {"a"}
+
+    with pytest.raises(ValueError, match="duplicated"):
+        load_scores([tmp_path, tmp_path])
+
+    _score_file(tmp_path, "b", [1, 1])
+    with pytest.raises(ValueError, match="disagree"):
+        load_scores([tmp_path])

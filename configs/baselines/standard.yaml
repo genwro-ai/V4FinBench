@@ -32,22 +32,23 @@ models:
       rsm: {low: 0.3, high: 1.0}
       bagging_temperature: {low: 0.0, high: 1.0}
 
-  realmlp:
-    params:
-      val_metric_name: cross_entropy
-      use_ls: false
-      batch_size: 1024
-    search:
-      num_emb_type: {choices: [none, pbld, pl, plr]}
-      add_front_scale: {choices: [true, false]}
-      lr: {low: 0.02, high: 0.3, log: true}
-      p_drop: {choices: [0.0, 0.15, 0.3]}
-      wd: {choices: [0.0, 0.02]}
-      plr_sigma: {low: 0.05, high: 0.5, log: true}
-      act: {choices: [relu, selu, mish]}
-      hidden_sizes: {choices: [[256, 256, 256], [64, 64, 64, 64, 64], [512]]}
-
   tabm:
+    n_trials: 20
     params:
       val_metric_name: 1-auc_ovr
       batch_size: 1024
+      arch_type: tabm-mini
+      tabm_k: 32
+      num_emb_type: pwl
+      patience: 16
+      allow_amp: true
+      share_training_batches: false
+    # Gorishniy et al. (2025) default space, as in pytabkit's TabM_HPO
+    search:
+      lr: {low: 1.0e-4, high: 3.0e-3, log: true}
+      weight_decay: {zero_or: {low: 1.0e-4, high: 0.1, log: true}}
+      n_blocks: {low: 1, high: 4}
+      d_block: {low: 64, high: 1024, step: 16}
+      dropout: {zero_or: {low: 0.0, high: 0.5}}
+      d_embedding: {low: 8, high: 32, step: 4}
+      num_emb_n_bins: {low: 2, high: 128}

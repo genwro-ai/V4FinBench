@@ -30,14 +30,6 @@ def _labels(df: pd.DataFrame, horizon: int) -> dict[tuple[str, int], int]:
     }
 
 
-def _observed(df: pd.DataFrame, horizon: int) -> dict[tuple[str, int], int]:
-    labeled = create_horizon_labels(df, horizon)
-    return {
-        (row.emis_id, row.year): row.label_observed_year
-        for row in labeled.itertuples(index=False)
-    }
-
-
 def test_final_distressed_report_is_the_event() -> None:
     df = _panel({"d": {2016: HEALTHY, 2017: HEALTHY, 2018: DISTRESSED}})
 
@@ -78,20 +70,25 @@ def test_healthy_exit_is_censored() -> None:
     assert _labels(df, 2) == {}
 
 
-def test_label_observed_year() -> None:
-    df = _panel(
-        {
-            "d": {2014: HEALTHY, 2015: DISTRESSED, 2017: HEALTHY, 2018: DISTRESSED},
-            "h": {2016: HEALTHY, 2017: HEALTHY},
-        }
-    )
+def test_final_report_with_unknown_status_is_censored() -> None:
+    df = _panel({"u": {2016: HEALTHY, 2017: HEALTHY, 2018: (float("nan"), -0.5, 0.3)}})
 
-    assert _observed(df, 1) == {
-        ("d", 2014): 2017,  # 2015 report distressed: resolved by the 2017 report
-        ("d", 2015): 2017,  # no report in 2016: resolved by the 2017 report
-        ("d", 2017): 2018,  # positive: observed in the event year
-        ("h", 2016): 2017,  # healthy report in the target year
-    }
+    assert _labels(df, 1) == {("u", 2016): 0}
+
+
+def test_known_failing_criterion_resolves_a_missing_one() -> None:
+    df = _panel({"r": {2016: HEALTHY, 2017: HEALTHY, 2018: (0.5, float("nan"), 0.3)}})
+
+    assert _labels(df, 1) == {("r", 2016): 0, ("r", 2017): 0}
+
+
+def test_missing_liquidity_without_short_term_liabilities_is_healthy() -> None:
+    df = _panel({"z": {2017: HEALTHY, 2018: (-0.5, -0.5, float("nan"))}})
+    df["Short_term_liabilities/total_assets"] = [0.2, 0.0]
+
+    assert _labels(df, 1) == {("z", 2017): 0}
+    df["Short_term_liabilities/total_assets"] = [0.2, float("nan")]
+    assert _labels(df, 1) == {}
 
 
 def test_duplicate_firm_years_are_rejected() -> None:

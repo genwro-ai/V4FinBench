@@ -9,9 +9,10 @@ import yaml
 from v4finbench.data.io import iter_splits
 from v4finbench.data.preprocessing import prepare_split
 from v4finbench.data.schema import HORIZONS
-from v4finbench.data.splits import TRACKS
-from v4finbench.evaluation.results import hardware
-from v4finbench.models.baselines import fit_model, positive_score
+from v4finbench.data.splits import TRACKS, in_track
+from v4finbench.evaluation.protocol import positive_score
+from v4finbench.evaluation.results import cell_dir, hardware
+from v4finbench.models.baselines import fit_model
 
 
 def parse_args() -> argparse.Namespace:
@@ -47,9 +48,11 @@ def main() -> None:
         config = yaml.safe_load(file)
 
     rows = []
-    for df, split in iter_splits(args.data_dir, list(HORIZONS), track=args.track):
+    for df, split in iter_splits(args.data_dir, list(HORIZONS)):
+        if not in_track(split.horizon, split.test_year, args.track):
+            continue
         data = prepare_split(df, split.train_idx, split.val_idx, split.test_idx)
-        cell = args.results / f"h{split.horizon}" / f"Y{split.test_year}"
+        cell = cell_dir(args.results, split.horizon, split.test_year)
         for model_name in args.models:
             run = json.loads((cell / f"{model_name}.metrics.json").read_text())
             params = json.loads(run["best_params"])
@@ -74,7 +77,8 @@ def main() -> None:
                     "train_seconds": train_seconds,
                     "val_inference_seconds": val_seconds,
                     "test_inference_seconds": test_seconds,
-                    "search_seconds": run.get("fit_seconds"),
+                    "search_seconds": run.get("tuning_train_seconds", 0)
+                    + run.get("tuning_val_inference_seconds", 0),
                     **hardware(),
                 }
             )

@@ -12,26 +12,49 @@ from tabpfn.finetuning import FinetunedTabPFNClassifier
 
 from v4finbench.data.preprocessing import prepare_split
 from v4finbench.data.splits import TemporalSplit
-from v4finbench.evaluation.metrics import binary_classification_metrics
-from v4finbench.evaluation.protocol import evaluate_test_scores, unseen_firm_mask
+from v4finbench.evaluation.protocol import finish_run, positive_score
 from v4finbench.evaluation.results import RunResult
-from v4finbench.evaluation.thresholds import find_best_f1_threshold
 from v4finbench.models.foundation.in_context import InContextModel
 from v4finbench.models.foundation.sampling import (
     SamplingConfig,
     apply_sampling,
-    torch_device,
 )
 
 SAMPLING_NAMES = {
     "none": "sample",
     "undersample": "undersample",
-    "prototype_undersampling": "proto",
 }
+
+
+def torch_device(device: str) -> torch.device:
+    if device != "auto":
+        return torch.device(device)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
 
 
 def finetuned_model_name(estimator: str, sampling: str) -> str:
     return f"{estimator}_finetuned_{SAMPLING_NAMES[sampling]}"
+
+
+class TabICLFinetuner(FinetunedTabICLClassifier):
+    # TabICL rewrites best.ckpt with epoch=epochs after training, so the best
+    # epoch is taken from the in-loop saves instead.
+    def fit(self, *args, **kwargs):
+        self.best_saves_ = []
+        return super().fit(*args, **kwargs)
+
+    def _save_checkpoint(self, *, epoch, is_best, **kwargs):
+        if is_best:
+            self.best_saves_.append(epoch)
+        super()._save_checkpoint(epoch=epoch, is_best=is_best, **kwargs)
+
+    @property
+    def best_epoch_(self) -> int:
+        return self.best_saves_[-2] if len(self.best_saves_) > 1 else 0
 
 
 def make_finetuner(
@@ -51,7 +74,7 @@ def make_finetuner(
             random_state=random_state,
         )
     if estimator == "tabicl":
-        return FinetunedTabICLClassifier(
+        return TabICLFinetuner(
             device=device,
             epochs=config["epochs"],
             learning_rate=learning_rate,
@@ -66,8 +89,11 @@ def make_finetuner(
     raise ValueError(f"Unknown estimator: {estimator}")
 
 
-def best_checkpoint(run_dir: Path) -> tuple[int, str]:
-    checkpoints = [*run_dir.glob("checkpoint_*_best.pth"), *run_dir.glob("best.ckpt")]
+def best_checkpoint(model, run_dir: Path) -> tuple[int, str]:
+    if isinstance(model, TabICLFinetuner):
+        epoch = model.best_epoch_
+        return epoch, str(run_dir / "best.ckpt") if epoch else "pretrained"
+    checkpoints = list(run_dir.glob("checkpoint_*_best.pth"))
     if not checkpoints:
         return 0, "pretrained"
     checkpoint = torch.load(checkpoints[0], map_location="cpu", weights_only=False)
@@ -93,7 +119,6 @@ def run_finetune(
             strategy=sampling,
             minority_to_majority_ratio=config["ratio"],
             random_state=random_state,
-            cache_dir=config.get("sampling_cache_dir"),
             max_rows=config.get("max_rows"),
         ),
     )
@@ -104,20 +129,24 @@ def run_finetune(
     trials: list[dict[str, Any]] = []
     for learning_rate in config["learning_rates"]:
         run_dir = output_dir / f"lr{learning_rate:g}"
-        model = make_finetuner(estimator, learning_rate, config, random_state)
+        shutil.rmtree(run_dir, ignore_errors=True)
+        finetuner = make_finetuner(estimator, learning_rate, config, random_state)
         start = time.perf_counter()
-        model.fit(X_train, y_train, X_val=X_val, y_val=data.y_val, output_dir=run_dir)
+        finetuner.fit(
+            X_train, y_train, X_val=X_val, y_val=data.y_val, output_dir=run_dir
+        )
         train_seconds = time.perf_counter() - start
-        model = InContextModel(model)
+        checkpoint = best_checkpoint(finetuner, run_dir)
+        model = InContextModel([finetuner])
         start = time.perf_counter()
-        val_score = model.predict_proba(X_val)[:, 1]
+        val_score = positive_score(model, X_val)
         val_inference_seconds = time.perf_counter() - start
         score = average_precision_score(data.y_val, val_score)
         trials.append(
             {
                 "learning_rate": learning_rate,
                 "validation_pr_auc": score,
-                "best_epoch": best_checkpoint(run_dir)[0],
+                "best_epoch": checkpoint[0],
                 "train_seconds": round(train_seconds, 2),
                 "val_inference_seconds": round(val_inference_seconds, 2),
             }
@@ -131,46 +160,27 @@ def run_finetune(
                 "learning_rate": learning_rate,
                 "run_dir": run_dir,
                 "val_score": val_score,
-                "checkpoint": best_checkpoint(run_dir),
+                "checkpoint": checkpoint,
                 "trial": trials[-1],
             }
         else:
             shutil.rmtree(run_dir, ignore_errors=True)
 
-    threshold = find_best_f1_threshold(data.y_val, best["val_score"])
-    validation_f1 = binary_classification_metrics(
-        data.y_val, best["val_score"], threshold
-    )["f1"]
-    start = time.perf_counter()
-    test_score = best["model"].predict_proba(data.X_test)[:, 1]
-    test_inference_seconds = time.perf_counter() - start
-
-    unseen = unseen_firm_mask(df, split.train_idx, split.test_idx)
-    return RunResult(
-        model=finetuned_model_name(estimator, sampling),
-        horizon=split.horizon,
-        test_year=split.test_year,
-        validation_f1=validation_f1,
-        metrics=evaluate_test_scores(data.y_test, test_score, threshold, unseen),
-        details={
+    return finish_run(
+        finetuned_model_name(estimator, sampling),
+        df,
+        split,
+        data,
+        best["model"],
+        best["val_score"],
+        trials,
+        best["trial"],
+        {
             "learning_rate": best["learning_rate"],
             "best_epoch": best["checkpoint"][0],
             "validation_pr_auc": best["score"],
             "weights": best["checkpoint"][1],
             "n_train_rows": int(len(y_train)),
             "sampling_seconds": round(sampling_seconds, 2),
-            "train_seconds": best["trial"]["train_seconds"],
-            "val_inference_seconds": best["trial"]["val_inference_seconds"],
-            "test_inference_seconds": round(test_inference_seconds, 2),
-            "test_rows_per_second": round(len(test_score) / test_inference_seconds),
-            "tuning_train_seconds": round(sum(t["train_seconds"] for t in trials), 2),
-            "tuning_val_inference_seconds": round(
-                sum(t["val_inference_seconds"] for t in trials), 2
-            ),
-            "trials": trials,
         },
-        test_idx=split.test_idx,
-        test_labels=data.y_test,
-        test_scores=test_score,
-        unseen_firm=unseen,
     )

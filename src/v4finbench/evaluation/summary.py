@@ -1,6 +1,7 @@
 import warnings
 from dataclasses import dataclass
 from itertools import combinations
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -172,3 +173,41 @@ def evaluate_scores(
                 )
 
     return pd.DataFrame(summary_rows), pd.DataFrame(paired_rows)
+
+
+def complete_models(scores: pd.DataFrame) -> pd.DataFrame:
+    tasks = scores.groupby("model")[["horizon", "test_year"]].apply(
+        lambda frame: frozenset(map(tuple, frame.drop_duplicates().to_numpy()))
+    )
+    track_tasks = frozenset().union(*tasks)
+    incomplete = [model for model, t in tasks.items() if t != track_tasks]
+    for model in incomplete:
+        print(
+            f"Excluding {model}: {len(tasks[model])} of {len(track_tasks)} tasks",
+            flush=True,
+        )
+    return scores[~scores["model"].isin(incomplete)]
+
+
+SCORE_FILES = "h*/Y*/*.parquet"
+KEY = ["model", "horizon", "test_year", "row_idx"]
+
+
+def load_scores(roots: list[Path]) -> pd.DataFrame:
+    scores = pd.concat(
+        pd.read_parquet(path)
+        for root in roots
+        for path in sorted(root.glob(SCORE_FILES))
+    )
+    if scores["split"].isna().any():
+        raise ValueError("Score files without a split column; rerun those models")
+    scores = scores[scores["split"] == "test"]
+    duplicated = scores.duplicated(KEY)
+    if duplicated.any():
+        raise ValueError(f"{int(duplicated.sum())} duplicated score rows across inputs")
+    labels = scores.drop_duplicates(["horizon", "test_year", "row_idx", "y_true"])
+    if labels.duplicated(["horizon", "test_year", "row_idx"]).any():
+        raise ValueError(
+            "Models disagree on test labels; were they built from one label file?"
+        )
+    return scores

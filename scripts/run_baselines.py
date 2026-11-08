@@ -1,14 +1,12 @@
 import argparse
-import json
 from pathlib import Path
 
 import yaml
 
 from v4finbench.data.io import iter_splits
-from v4finbench.data.schema import HORIZONS
-from v4finbench.data.splits import TRACKS
-from v4finbench.evaluation.results import hardware, write_test_scores
-from v4finbench.models.baselines import run_baseline
+from v4finbench.data.schema import HORIZONS, horizon_file
+from v4finbench.evaluation.results import cell_dir, is_current, provenance, save_run
+from v4finbench.models.baselines import run_baseline, trial_budget
 
 
 def parse_args() -> argparse.Namespace:
@@ -27,7 +25,6 @@ def parse_args() -> argparse.Namespace:
         "--horizons", type=int, nargs="+", choices=HORIZONS, default=HORIZONS
     )
     parser.add_argument("--test-year", type=int, default=None)
-    parser.add_argument("--track", choices=TRACKS, default="full")
     parser.add_argument("--n-trials", type=int, default=None)
     parser.add_argument("--random-state", type=int, default=42)
     parser.add_argument("--save-models", action="store_true")
@@ -45,14 +42,22 @@ def main() -> None:
     if unknown:
         raise ValueError(f"Models missing from {args.config}: {sorted(unknown)}")
 
-    for df, split in iter_splits(
-        args.data_dir, args.horizons, args.test_year, args.track
-    ):
-        cell = args.out / f"h{split.horizon}" / f"Y{split.test_year}"
+    for df, split in iter_splits(args.data_dir, args.horizons, args.test_year):
+        cell = cell_dir(args.out, split.horizon, split.test_year)
         for model_name in models:
             metrics_path = cell / f"{model_name}.metrics.json"
-            if metrics_path.exists() and not args.overwrite:
-                print(f"Skipping {metrics_path} (exists)", flush=True)
+            model_config = config["models"][model_name]
+            expected = provenance(
+                {
+                    "model": model_config,
+                    "n_trials": trial_budget(model_config, config, args.n_trials),
+                    "early_stopping_rounds": config.get("early_stopping_rounds"),
+                    "random_state": args.random_state,
+                },
+                args.data_dir / horizon_file(split.horizon),
+            )
+            if is_current(metrics_path, expected) and not args.overwrite:
+                print(f"Skipping {metrics_path} (current)", flush=True)
                 continue
             result = run_baseline(
                 df,
@@ -64,11 +69,7 @@ def main() -> None:
                 output_dir=cell if args.save_models else None,
                 progress=not args.no_progress,
             )
-            write_test_scores(cell / f"{model_name}.parquet", result, df)
-            metrics_path.write_text(
-                json.dumps(result.to_row() | hardware(), indent=2, default=str),
-                encoding="utf-8",
-            )
+            save_run(cell, result, df, expected)
             m = result.metrics
             print(
                 f"{model_name:>20s} h{split.horizon} Y{split.test_year}: "

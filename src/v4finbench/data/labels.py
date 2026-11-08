@@ -1,21 +1,30 @@
 import numpy as np
 import pandas as pd
 
-from v4finbench.data.schema import (
-    FIRM_COL,
-    LABEL_YEAR_COL,
-    TARGET_COL,
-    TERMINAL_YEAR,
-    YEAR_COL,
-)
+from v4finbench.data.schema import FIRM_COL, TARGET_COL, TERMINAL_YEAR, YEAR_COL
+
+LIQUIDITY = "Current_assets/short_term_liabilities"
+SHORT_TERM_LIABILITIES = "Short_term_liabilities/total_assets"
 
 
-def meets_distress_criterion(df: pd.DataFrame) -> pd.Series:
-    return (
-        (df["Equity/total_assets"] < 0)
-        & (df["EBITDA/total_assets"] < 0)
-        & (df["Current_assets/short_term_liabilities"] <= 0.6)
+def distress_status(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    liquidity = df[LIQUIDITY].to_numpy(dtype=float)
+    # the ratio is missing when short-term liabilities are zero: infinite liquidity
+    if SHORT_TERM_LIABILITIES in df:
+        no_liabilities = df[SHORT_TERM_LIABILITIES].to_numpy(dtype=float) == 0
+        liquidity = np.where(np.isnan(liquidity) & no_liabilities, np.inf, liquidity)
+    values = np.column_stack(
+        [
+            df["Equity/total_assets"].to_numpy(dtype=float),
+            df["EBITDA/total_assets"].to_numpy(dtype=float),
+            liquidity,
+        ]
     )
+    known = ~np.isnan(values)
+    meets = np.column_stack([values[:, 0] < 0, values[:, 1] < 0, values[:, 2] <= 0.6])
+    distressed = (known & meets).all(axis=1)
+    unknown = ~distressed & ~(known & ~meets).any(axis=1)
+    return distressed, unknown
 
 
 def create_horizon_labels(df: pd.DataFrame, horizon: int) -> pd.DataFrame:
@@ -27,67 +36,29 @@ def create_horizon_labels(df: pd.DataFrame, horizon: int) -> pd.DataFrame:
 
     firm = df[FIRM_COL]
     year = df[YEAR_COL].to_numpy()
-    distressed = meets_distress_criterion(df).to_numpy()
+    distressed, unknown = distress_status(df)
 
     last_year = df.groupby(firm)[YEAR_COL].transform("max").to_numpy()
-    final_distressed = (
-        pd.Series(distressed & (year == last_year), index=df.index)
-        .groupby(firm)
-        .transform("any")
-        .to_numpy()
-    )
-    has_event = final_distressed & (last_year < TERMINAL_YEAR)
+    is_last = year == last_year
+
+    def final(flag: np.ndarray) -> np.ndarray:
+        return (
+            pd.Series(flag & is_last, index=df.index)
+            .groupby(firm)
+            .transform("any")
+            .to_numpy()
+        )
+
+    final_distressed, final_unknown = final(distressed), final(unknown)
     target_year = year + horizon
 
-    positive = has_event & (target_year == last_year)
+    positive = (
+        final_distressed & (last_year < TERMINAL_YEAR) & (target_year == last_year)
+    )
     negative = (target_year < last_year) | (
-        ~has_event
-        & (target_year == last_year)
-        & ~((last_year == TERMINAL_YEAR) & final_distressed)
+        (target_year == last_year) & ~final_distressed & ~final_unknown
     )
 
-    keep = positive | negative
-    labeled = df.loc[keep].copy()
-    labeled[TARGET_COL] = positive[keep].astype(np.int8)
-    labeled[LABEL_YEAR_COL] = _label_observed_year(
-        labeled[FIRM_COL].to_numpy(),
-        target_year[keep],
-        np.where(positive[keep], last_year[keep], np.nan),
-        pd.DataFrame(
-            {FIRM_COL: firm.to_numpy(), "_report_year": year, "_distressed": distressed}
-        ),
-    )
+    labeled = df.loc[positive | negative].copy()
+    labeled[TARGET_COL] = positive[positive | negative].astype(np.int8)
     return labeled.reset_index(drop=True)
-
-
-def _label_observed_year(
-    firms: np.ndarray,
-    target_year: np.ndarray,
-    event_year: np.ndarray,
-    reports: pd.DataFrame,
-) -> np.ndarray:
-    queries = pd.DataFrame(
-        {FIRM_COL: firms, "_target_year": target_year, "_row": np.arange(len(firms))}
-    )
-    at_target = queries.merge(
-        reports,
-        left_on=[FIRM_COL, "_target_year"],
-        right_on=[FIRM_COL, "_report_year"],
-        how="left",
-        validate="many_to_one",
-    )
-    healthy_at_target = (at_target["_distressed"] == False).to_numpy()  # noqa: E712
-
-    next_report = pd.merge_asof(
-        queries.sort_values("_target_year"),
-        reports.sort_values("_report_year"),
-        left_on="_target_year",
-        right_on="_report_year",
-        by=FIRM_COL,
-        direction="forward",
-        allow_exact_matches=False,
-    ).sort_values("_row")
-    next_year = next_report["_report_year"].to_numpy(dtype=float)
-
-    observed = np.where(healthy_at_target, target_year, next_year)
-    return np.where(np.isnan(event_year), observed, event_year).astype(np.int64)

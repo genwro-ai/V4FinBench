@@ -1,33 +1,31 @@
 n_trials: 1
 
-sampling: &sampling
-  ratio: 0.3
-  max_rows: 100000
-  sampling_cache_dir: data/cache/sampling
+# default: one fixed context; tuned: the context picked per task on validation PR-AUC
+contexts: &contexts
+  - {sampling: none}
+  - {sampling: undersample, ratio: 0.1}
+  - {sampling: undersample, ratio: 0.3}
+  - {sampling: fill}
+  - {sampling: undersample, ratio: 0.1, bags: 8}
+  - {sampling: undersample, ratio: 0.3, bags: 8}
 
 models:
-  tabpfn_sample:
+  tabpfn_default:
     estimator: tabpfn
-    params: {<<: *sampling, sampling: none}
-  tabpfn_undersample:
+    params: {sampling: none, max_rows: 100000}
+  tabpfn_tuned:
     estimator: tabpfn
-    params: {<<: *sampling, sampling: undersample}
-  tabpfn_oversample:
-    estimator: tabpfn
-    params: {<<: *sampling, sampling: oversample}
-  tabpfn_proto:
-    estimator: tabpfn
-    params: {<<: *sampling, sampling: prototype_undersampling}
+    grid: true
+    params: {max_rows: 100000}
+    search:
+      context: {choices: *contexts}
 
-  tabicl_sample:
+  tabicl_default:
     estimator: tabicl
-    params: {<<: *sampling, sampling: none}
-  tabicl_undersample:
+    params: {sampling: none, max_rows: 100000}
+  tabicl_tuned:
     estimator: tabicl
-    params: {<<: *sampling, sampling: undersample}
-  tabicl_oversample:
-    estimator: tabicl
-    params: {<<: *sampling, sampling: oversample}
-  tabicl_proto:
-    estimator: tabicl
-    params: {<<: *sampling, sampling: prototype_undersampling}
+    grid: true
+    params: {max_rows: 100000}
+    search:
+      context: {choices: *contexts}
