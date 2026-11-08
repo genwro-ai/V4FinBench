@@ -1,116 +1,124 @@
 # Reproduction
 
-Install dependencies with `uv`:
+```bash
+uv sync --locked --all-extras
+```
+
+This installs every extra (dev tools, `pytabkit`, torch, TabPFN, TabICL). A
+narrower `uv sync --extra dev` removes the others from the environment.
+
+## Data
+
+Place `company_years.parquet` in `data/raw/` (see the README), then build the
+labels, describe the splits and summarize the data:
 
 ```bash
-uv sync --extra dev
+uv run python scripts/build_labels.py
+uv run python scripts/build_temporal_splits.py
+uv run python scripts/summarize_data.py
 ```
 
-Download the Kaggle files manually into `data/raw/`, or use:
+`build_temporal_splits.py` writes `data/temporal_splits/split_definition.json`,
+`cells.txt` and `tasks_h{h}.parquet` (task membership by `emis_id` and year);
+`summarize_data.py` writes row and positive counts by horizon, country and year
+to `results/generated/data_summary/`.
+
+## Baselines
 
 ```bash
-uv sync --extra kaggle
-uv run python scripts/download_kaggle.py --out data/raw
+uv run python scripts/run_baselines.py
 ```
 
-Generate deterministic folds:
+Runs every model in `configs/baselines/standard.yaml` (logistic regression,
+XGBoost, LightGBM, CatBoost, TabM) on all 25 tasks. Useful options:
+`--models xgboost catboost`, `--horizons 1 3`, `--test-year 2014`,
+`--n-trials 5` for a quick run, `--save-models`.
 
-```bash
-uv run python scripts/build_labels.py --input data/raw/company_years.parquet --out data/processed
-uv run python scripts/verify_labels.py --generated data/processed --reference data/raw
-uv run python scripts/summarize_data.py --data-dir data/raw --out results/generated/data_summary.csv
-uv run python scripts/build_folds.py --data-dir data/raw --out data/folds --seed 42
-```
+On macOS, run `tabm` in a separate invocation from `xgboost`/`lightgbm`: torch
+and Homebrew's `libomp` cannot share a process.
 
-The first label command regenerates the six horizon files into `data/processed/`.
-The second compares the existing regenerated files against the released Kaggle
-files in `data/raw/` without recalculating labels.
+## Foundation models
 
-Each horizon fold directory includes:
+TabPFN-3.5 (`tabpfn==9.2.0`) and TabICL v2 (`tabicl==2.2.0`) need a GPU. The
+TabPFN-3.5 weights require an accepted license and a Prior Labs API key
+(`TABPFN_TOKEN`) on first download; on offline nodes, copy the weight cache and
+set `TABPFN_MODEL_CACHE_DIR`.
 
-```text
-fold_assignments.txt
-split_0_train_idx.txt
-split_0_val_idx.txt
-split_0_test_idx.txt
-...
-metadata.json
-```
-
-`metadata.json` records the seed, fold sizes, full-dataset class counts, and
-train/validation/test class counts for each fold rotation.
-
-All model runners should use the shared preprocessing and evaluation utilities
-under `src/v4finbench/`: training-only median imputation, training-only
-standardization, validation F1 threshold calibration, and test-set metric
-reporting.
-
-Run a small baseline smoke test:
+In-context (no training) runs through the baseline runner with its own config:
+`tabpfn_default` and `tabicl_default` use a 100k-row stratified sample of the
+training set as context; `tabpfn_tuned` and `tabicl_tuned` pick the context per
+task on validation PR-AUC from the grid in the config.
 
 ```bash
 uv run python scripts/run_baselines.py \
-  --data-dir data/raw \
-  --folds-dir data/folds \
-  --horizon 0 \
-  --fold 0 \
-  --model logistic_regression \
-  --max-candidates 1 \
-  --no-save-model
+  --config configs/foundation/in_context.yaml --models tabpfn_default
 ```
 
-`run_baselines.py` replaces `metrics.csv` and `metrics.json` by default so
-reruns do not silently duplicate rows. Use `--append` to add more runs to an
-existing metrics file.
-
-Aggregate per-fold baseline metrics:
+Fine-tuning is deferred. It runs one estimator and sampling variant per call
+(sampling: `none`, `undersample`). For each task it fine-tunes for up to 10
+epochs per learning rate in `configs/foundation/finetune.yaml`, early stopping
+on the validation years (patience 3), keeps the learning rate with the best
+validation PR-AUC and saves that run's best-epoch weights next to its results.
 
 ```bash
-uv run python scripts/aggregate_results.py \
-  --input results/generated/baselines/metrics.csv \
-  --out results/generated/baselines/summary.csv
+uv run python scripts/finetune_foundation.py --estimator tabpfn --sampling none
 ```
 
-Run a local vanilla TabPFN smoke test. Keep the context and split samples small
-locally; full paper-scale TabPFN runs are much heavier.
+## Athena (Slurm)
+
+Stage the raw data and weights once under `$SCRATCH/V4FinBench-assets`
+(`company_years.parquet`, `tabpfn/tabpfn-v3.5-20260909.safetensors`, and the
+TabICL checkpoint in a Hugging Face cache under `hf/`). `slurm/athena_env.sh`
+points the libraries at them in offline mode. In an interactive GPU allocation,
+from the checkout:
 
 ```bash
-uv sync --extra tabpfn
-uv run --extra tabpfn python scripts/run_tabpfn.py \
-  --config configs/tabpfn/local_smoke.yaml \
-  --data-dir data/raw \
-  --folds-dir data/folds \
-  --horizon 0 \
-  --fold 0
+bash slurm/setup.sh
 ```
 
-For paper-scale vanilla TabPFN context evaluation, remove the max-sample smoke
-limits and use `--n-context-samples 10000`.
-
-To evaluate a specific TabPFN checkpoint or weights file, pass `--model-path`
-or set `model_path` in the YAML config. The value is forwarded to
-`TabPFNClassifier(model_path=...)`.
-
-Fine-tune TabPFN for one horizon/fold:
+This installs the environment (`uv sync --locked --all-extras`), builds labels
+and task files and checks that both models load. Then submit one array per
+model, one element per task (line of `cells.txt`):
 
 ```bash
-uv run --extra tabpfn python scripts/finetune_tabpfn.py \
-  --config configs/tabpfn/finetune_prototype_undersample.yaml \
-  --data-dir data/raw \
-  --folds-dir data/folds \
-  --horizon 0 \
-  --fold 0 \
-  --model-path /path/to/tabpfn_checkpoint.ckpt \
-  --device cuda
+RUNNER=baseline CONFIG=configs/foundation/in_context.yaml MODEL=tabpfn_default \
+  sbatch --array=0-24 slurm/task.sbatch
+RUNNER=baseline CONFIG=configs/baselines/standard.yaml MODEL=tabm \
+  sbatch --array=0-24 slurm/task.sbatch
+RUNNER=finetune ESTIMATOR=tabpfn SAMPLING=none sbatch --array=0-24 slurm/task.sbatch
 ```
 
-The fine-tuning script writes per-epoch `metrics.csv`, `metrics.json`, and
-`best_epoch.json` under `results/generated/tabpfn_finetune/h{horizon}/fold_{fold}`.
+## Outputs and evaluation
 
-Aggregate best fine-tuning epochs across folds and horizons:
+`run_baselines.py` writes one pair of files per model and split under
+`results/generated/baselines/h{h}/Y{Y}/` (`finetune_foundation.py` under
+`results/generated/finetune/`): `{model}.parquet` with per-row validation and
+test scores (model, horizon, test year, `split`, row index, `emis_id`, country,
+label, score, thresholded prediction, unseen-firm flag) and
+`{model}.metrics.json` with the split's metrics, selected hyperparameters,
+timings, hardware and provenance (config hash, hash of the
+`src/v4finbench/data` and `models` code, label-file hash, package versions,
+commit, dirty flag). A cell is skipped only when its config, code and data
+hashes and package versions all match; otherwise it reruns. `--overwrite`
+forces a rerun. Jobs can run in parallel and be resubmitted.
+
+Summarize with confidence intervals:
 
 ```bash
-uv run python scripts/aggregate_finetune_best.py \
-  --root results/generated/tabpfn_finetune \
-  --out results/generated/tabpfn_finetune/best_epochs.csv \
-  --summary results/generated/tabpfn_finetune/summary.csv
+uv run python scripts/evaluate.py
+uv run python scripts/evaluate.py --track full
+uv run python scripts/evaluate.py \
+  --results results/generated/baselines results/generated/finetune
 ```
+
+`evaluate.py` reads `h*/Y*/*.parquet` under each `--results` root, uses the test
+rows and fails on duplicate rows or conflicting labels. It writes to
+`results/generated/summary/`: `{track}_summary.csv` (metrics with 95% intervals
+per model and horizon), `{track}_paired.csv` (paired model differences) and
+`{track}_per_split.csv` (one row per model and task). Models that do not cover
+every task of the track are excluded.
+
+`scripts/time_models.py --models xgboost` refits each task's selected
+configuration and times training and inference on the current machine; its
+search time is the sum of the tuning trials' training and validation-inference
+times.

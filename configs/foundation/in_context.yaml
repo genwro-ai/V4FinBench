@@ -1,0 +1,31 @@
+n_trials: 1
+
+# default: one fixed context; tuned: the context picked per task on validation PR-AUC
+contexts: &contexts
+  - {sampling: none}
+  - {sampling: undersample, ratio: 0.1}
+  - {sampling: undersample, ratio: 0.3}
+  - {sampling: fill}
+  - {sampling: undersample, ratio: 0.1, bags: 8}
+  - {sampling: undersample, ratio: 0.3, bags: 8}
+
+models:
+  tabpfn_default:
+    estimator: tabpfn
+    params: {sampling: none, max_rows: 100000}
+  tabpfn_tuned:
+    estimator: tabpfn
+    grid: true
+    params: {max_rows: 100000}
+    search:
+      context: {choices: *contexts}
+
+  tabicl_default:
+    estimator: tabicl
+    params: {sampling: none, max_rows: 100000}
+  tabicl_tuned:
+    estimator: tabicl
+    grid: true
+    params: {max_rows: 100000}
+    search:
+      context: {choices: *contexts}

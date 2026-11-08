@@ -1,65 +1,50 @@
 import numpy as np
 
-from v4finbench.sampling.prototypes import closest_points_to_centers, create_prototypes
-from v4finbench.sampling.strategies import SamplingConfig, apply_sampling
+from v4finbench.models.foundation.sampling import (
+    SamplingConfig,
+    apply_sampling,
+    stratified_subsample,
+)
+
+X = np.arange(1000, dtype=float).reshape(-1, 1)
+Y = np.array([1] * 30 + [0] * 970)
 
 
-def test_closest_points_to_centers_returns_real_rows() -> None:
-    X = np.array([[0.0], [2.0], [10.0]])
-    centers = np.array([[1.8], [9.0]])
+def test_no_sampling_keeps_every_row() -> None:
+    _, y_sampled = apply_sampling(X, Y, SamplingConfig(strategy="none"))
 
-    closest = closest_points_to_centers(X, centers)
-
-    np.testing.assert_array_equal(closest, np.array([[2.0], [10.0]]))
+    assert len(y_sampled) == 1000 and int(y_sampled.sum()) == 30
 
 
-def test_create_prototypes_is_deterministic() -> None:
-    X = np.arange(20, dtype=float).reshape(-1, 1)
+def test_undersampling_reaches_requested_ratio() -> None:
+    config = SamplingConfig(strategy="undersample", minority_to_majority_ratio=0.5)
+    _, y_sampled = apply_sampling(X, Y, config)
 
-    first = create_prototypes(X, n_prototypes=4, random_state=42)
-    second = create_prototypes(X, n_prototypes=4, random_state=42)
+    assert int(y_sampled.sum()) == 30 and int((y_sampled == 0).sum()) == 60
+
+
+def test_fill_keeps_every_positive_up_to_the_row_budget() -> None:
+    _, y_sampled = apply_sampling(X, Y, SamplingConfig(strategy="fill", max_rows=200))
+
+    assert len(y_sampled) == 200 and int(y_sampled.sum()) == 30
+
+
+def test_max_rows_keeps_the_class_ratio() -> None:
+    _, y_sampled = apply_sampling(X, Y, SamplingConfig(strategy="none", max_rows=100))
+
+    assert len(y_sampled) == 100 and int(y_sampled.sum()) == 3
+
+
+def test_sampled_rows_are_real_rows_and_seeded() -> None:
+    config = SamplingConfig(strategy="undersample", random_state=3)
+    first, _ = apply_sampling(X, Y, config)
+    second, _ = apply_sampling(X, Y, config)
 
     np.testing.assert_array_equal(first, second)
+    assert set(first.ravel()) <= set(X.ravel())
 
 
-def test_random_undersampling_reaches_requested_ratio() -> None:
-    X = np.arange(24, dtype=float).reshape(-1, 1)
-    y = np.array([1, 1, 1, 1, *([0] * 20)])
+def test_stratified_subsample_keeps_class_ratio() -> None:
+    keep = stratified_subsample(Y, 100, np.random.default_rng(0))
 
-    _, y_sampled = apply_sampling(
-        X,
-        y,
-        SamplingConfig(strategy="undersample", minority_to_majority_ratio=0.5),
-    )
-
-    assert int((y_sampled == 1).sum()) == 4
-    assert int((y_sampled == 0).sum()) == 8
-
-
-def test_prototype_undersampling_keeps_minority_and_majority_prototypes() -> None:
-    X = np.arange(24, dtype=float).reshape(-1, 1)
-    y = np.array([1, 1, 1, 1, *([0] * 20)])
-
-    X_sampled, y_sampled = apply_sampling(
-        X,
-        y,
-        SamplingConfig(
-            strategy="prototype_undersampling",
-            minority_to_majority_ratio=0.5,
-            use_mini_batch=False,
-        ),
-    )
-
-    assert X_sampled.shape == (12, 1)
-    assert int((y_sampled == 1).sum()) == 4
-    assert int((y_sampled == 0).sum()) == 8
-
-
-def test_no_sampling_returns_inputs_unchanged() -> None:
-    X = np.array([[1.0], [2.0]])
-    y = np.array([0, 1])
-
-    X_sampled, y_sampled = apply_sampling(X, y, SamplingConfig(strategy="none"))
-
-    np.testing.assert_array_equal(X_sampled, X)
-    np.testing.assert_array_equal(y_sampled, y)
+    assert len(keep) == 100 and int(Y[keep].sum()) == 3
